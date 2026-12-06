@@ -1,0 +1,329 @@
+# Managed by jessiqa1118/standards. Do not edit here.
+#
+# Fixes important review findings inside the reviewed pull request. Claude
+# edits on a read-only job, a job without write access runs the repository
+# checks, and a job without Claude re-checks the guard and pushes to the pull
+# request's own `if/` branch. It never pushes elsewhere and never merges.
+name: std-fix
+
+on:
+  workflow_call:
+    inputs:
+      pr_number: {type: number, required: true}
+      head_ref: {type: string, required: true}
+      head_sha: {type: string, required: true}
+      base_sha: {type: string, required: true}
+      review_artifact: {type: string, required: true}
+
+permissions: {}
+
+jobs:
+  fix:
+    name: Fix findings with Claude
+    # Read-only token plus the Claude credential: allowed on the self-hosted
+    # pool. The push and report jobs, which write, stay on GitHub-hosted runners.
+    runs-on: ${{ fromJSON(vars.STANDARDS_RUNNER || '"ubuntu-latest"') }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      blocked: ${{ steps.bundle.outputs.blocked }}
+      changed: ${{ steps.bundle.outputs.changed }}
+      tree_sha: ${{ steps.bundle.outputs.tree_sha }}
+    steps:
+      - name: Check out the reviewed head
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: Install GitHub CLI on the self-hosted pool
+        if: runner.environment == 'self-hosted'
+        run: |
+          set -euo pipefail
+          version=2.89.0
+          sha256=d0422caade520530e76c1c558da47daebaa8e1203d6b7ff10ad7d6faba3490d8
+          archive="${RUNNER_TEMP}/gh.tar.gz"
+          curl -fsSL --retry 3 -o "${archive}" \
+            "https://github.com/cli/cli/releases/download/v${version}/gh_${version}_linux_amd64.tar.gz"
+          echo "${sha256}  ${archive}" | sha256sum -c --quiet -
+          mkdir -p "${RUNNER_TEMP}/gh-cli"
+          tar -xzf "${archive}" -C "${RUNNER_TEMP}/gh-cli" --strip-components=2 "gh_${version}_linux_amd64/bin/gh"
+          rm -f "${archive}"
+          echo "${RUNNER_TEMP}/gh-cli" >>"${GITHUB_PATH}"
+
+      - name: Load trusted controls from the base revision
+        id: controls
+        env:
+          BASE_SHA: ${{ inputs.base_sha }}
+        run: |
+          set -euo pipefail
+          control="${RUNNER_TEMP}/std-control"
+          mkdir -p "${control}"
+          git show "${BASE_SHA}:.github/standards/std.py" >"${control}/std.py"
+          git show "${BASE_SHA}:.github/standards/prompts/fix.md" >"${control}/fix.md"
+          git show "${BASE_SHA}:.github/standards.local.json" >"${control}/standards.local.json" 2>/dev/null || true
+          echo "CONTROL=${control}" >>"${GITHUB_ENV}"
+          delimiter="PROMPT_$(openssl rand -hex 16)"
+          { echo "fix<<${delimiter}"; cat "${control}/fix.md"; echo "${delimiter}"; } >>"${GITHUB_OUTPUT}"
+
+      - name: Download the review
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ${{ inputs.review_artifact }}
+          path: ${{ runner.temp }}/std-review
+
+      - name: Set up the repository toolchain
+        uses: ./.github/actions/repo-setup
+
+      - name: Prepare the run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          BASE_SHA: ${{ inputs.base_sha }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          mkdir -p .std-work
+          echo '.std-work/' >>.git/info/exclude
+          echo "${BASE_SHA}" >.std-work/base-sha
+          cp "${RUNNER_TEMP}/std-review/review.json" .std-work/review.json
+          gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" \
+            --jq '"# Pull request #" + (.number|tostring) + ": " + .title + "\n\n" + (.body // "")' \
+            >.std-work/pr.md
+          python3 -I "${CONTROL}/std.py" pin --base "${BASE_SHA}"
+
+      - name: Fix the findings
+        uses: anthropics/claude-code-action@9f8ede8e419ef9c96137a6e6da7e943d25a08412 # v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          allowed_bots: github-actions
+          prompt: |
+            ${{ steps.controls.outputs.fix }}
+
+            Task: address the findings in `.std-work/review.json`.
+          claude_args: >-
+            --max-turns 80
+            --allowedTools "Read,Edit,Write,Glob,Grep,Bash(./scripts/check.sh),Bash(ls:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*)"
+            --disallowedTools "Bash(git push:*),Bash(git commit:*),Bash(gh:*),Bash(curl:*),WebFetch,WebSearch"
+
+      - name: Guard, commit and bundle the fix
+        id: bundle
+        env:
+          HEAD_SHA: ${{ inputs.head_sha }}
+        run: |
+          set -euo pipefail
+          report_blocked() {
+            # Paths come from Claude's edits: keep one sanitized line.
+            safe="$(printf '%s' "$1" | head -n 10 | tr '\n' ';' | tr -cd '[:alnum:] ._/:;-' | cut -c1-500)"
+            echo "blocked=${safe}" >>"${GITHUB_OUTPUT}"
+            exit 1
+          }
+          if ! out="$(python3 -I "${CONTROL}/std.py" unpin 2>&1)"; then report_blocked "${out}"; fi
+          if ! out="$(python3 -I "${CONTROL}/std.py" guard --base "${HEAD_SHA}" --worktree 2>&1)"; then
+            report_blocked "$(printf '%s\n' "${out}" | grep 'protected path changed' || echo "${out}")"
+          fi
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "Claude made no changes."
+            echo "changed=false" >>"${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          test -s .std-work/commit-message.txt
+          printf '\nStd-Autofix: true\n' >>.std-work/commit-message.txt
+          git add -A
+          git -c core.hooksPath=/dev/null commit --quiet --no-verify -F .std-work/commit-message.txt
+          echo "changed=true" >>"${GITHUB_OUTPUT}"
+          echo "tree_sha=$(git rev-parse 'HEAD^{tree}')" >>"${GITHUB_OUTPUT}"
+          mkdir -p "${RUNNER_TEMP}/std-fix"
+          git format-patch --binary --output-directory "${RUNNER_TEMP}/std-fix/patches" "${HEAD_SHA}..HEAD"
+
+      - name: Upload the fix
+        if: steps.bundle.outputs.changed == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: std-fix-${{ inputs.pr_number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/std-fix
+          retention-days: 14
+
+  validate:
+    name: Validate the fix without write access
+    needs: fix
+    if: needs.fix.outputs.changed == 'true'
+    runs-on: ${{ fromJSON(vars.STANDARDS_RUNNER || '"ubuntu-latest"') }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.head_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: std-fix-${{ inputs.pr_number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/std-fix
+      - name: Apply the fix and verify the tree
+        env:
+          TREE_SHA: ${{ needs.fix.outputs.tree_sha }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git -c core.hooksPath=/dev/null am --quiet --committer-date-is-author-date "${RUNNER_TEMP}"/std-fix/patches/*.patch
+          test "$(git rev-parse 'HEAD^{tree}')" = "${TREE_SHA}"
+      - name: Set up the repository toolchain
+        uses: ./.github/actions/repo-setup
+      - name: Run repository checks
+        run: ./scripts/check.sh
+
+  push:
+    name: Push the validated fix
+    needs: [fix, validate]
+    if: ${{ !cancelled() && needs.fix.outputs.changed == 'true' }}
+    runs-on: ${{ fromJSON(vars.WRITE_RUNNER || '"ubuntu-latest"') }}
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: write
+    outputs:
+      pushed: ${{ steps.push.outputs.pushed }}
+    steps:
+      # The ARC runner image has no GitHub CLI.
+      - name: Install GitHub CLI on the self-hosted pool
+        if: runner.environment == 'self-hosted'
+        run: |
+          set -euo pipefail
+          version=2.89.0
+          sha256=d0422caade520530e76c1c558da47daebaa8e1203d6b7ff10ad7d6faba3490d8
+          archive="${RUNNER_TEMP}/gh.tar.gz"
+          curl -fsSL --retry 3 -o "${archive}" \
+            "https://github.com/cli/cli/releases/download/v${version}/gh_${version}_linux_amd64.tar.gz"
+          echo "${sha256}  ${archive}" | sha256sum -c --quiet -
+          mkdir -p "${RUNNER_TEMP}/gh-cli"
+          tar -xzf "${archive}" -C "${RUNNER_TEMP}/gh-cli" --strip-components=2 "gh_${version}_linux_amd64/bin/gh"
+          rm -f "${archive}"
+          echo "${RUNNER_TEMP}/gh-cli" >>"${GITHUB_PATH}"
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.head_sha }}
+          fetch-depth: 0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: std-fix-${{ inputs.pr_number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/std-fix
+      - name: Re-check and push, or report why not
+        id: push
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          HEAD_REF: ${{ inputs.head_ref }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+          BASE_SHA: ${{ inputs.base_sha }}
+          TREE_SHA: ${{ needs.fix.outputs.tree_sha }}
+          VALIDATION: ${{ needs.validate.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          report() {
+            gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" -f body="$1" >/dev/null
+          }
+          if [ "${VALIDATION}" != success ]; then
+            report "Claude prepared a fix, but scripts/check.sh failed (${VALIDATION}), so nothing was pushed. ${RUN_URL}"
+            exit 0
+          fi
+          case "${HEAD_REF}" in
+            if/*) ;;
+            *) echo "::error::Refusing to push to ${HEAD_REF}."; exit 1 ;;
+          esac
+          # Claude never ran in this job: load the guard from the base revision.
+          guard="${RUNNER_TEMP}/std.py"
+          git show "${BASE_SHA}:.github/standards/std.py" >"${guard}"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git -c core.hooksPath=/dev/null am --quiet --committer-date-is-author-date "${RUNNER_TEMP}"/std-fix/patches/*.patch
+          test "$(git rev-parse 'HEAD^{tree}')" = "${TREE_SHA}"
+          git show "${BASE_SHA}:.github/standards.local.json" >.github/standards.local.json 2>/dev/null || rm -f .github/standards.local.json
+          python3 -I "${guard}" guard --base "${HEAD_SHA}" --require-changes
+          git checkout HEAD -- .github/standards.local.json 2>/dev/null || rm -f .github/standards.local.json
+          remote="$(git ls-remote origin "refs/heads/${HEAD_REF}" | cut -f 1)"
+          if [ "${remote}" != "${HEAD_SHA}" ]; then
+            report "Claude prepared a validated fix, but ${HEAD_REF} moved, so nothing was pushed. The new head gets its own review."
+            exit 0
+          fi
+          if ! git push --force-with-lease="refs/heads/${HEAD_REF}:${HEAD_SHA}" origin "HEAD:refs/heads/${HEAD_REF}"; then
+            report "Claude prepared a validated fix, but ${HEAD_REF} changed while pushing, so nothing was pushed. ${RUN_URL}"
+            exit 0
+          fi
+          echo "pushed=true" >>"${GITHUB_OUTPUT}"
+          report "Claude fixed the important findings and pushed $(git rev-parse --short HEAD) after scripts/check.sh passed. A new review has started. ${RUN_URL}"
+          # Pushes made with GITHUB_TOKEN do not start workflows, so start them.
+          gh workflow run std-validate.yml --repo "${GITHUB_REPOSITORY}" --ref "${HEAD_REF}"
+          gh workflow run std-review.yml --repo "${GITHUB_REPOSITORY}" --ref "${HEAD_REF}" -f pr_number="${PR_NUMBER}"
+
+  report:
+    name: Report when no fix was pushed
+    needs: [fix, push]
+    if: >-
+      always() &&
+      (needs.fix.result != 'success' || needs.fix.outputs.changed != 'true' ||
+       needs.push.result != 'success' || needs.push.outputs.pushed != 'true')
+    runs-on: ${{ fromJSON(vars.WRITE_RUNNER || '"ubuntu-latest"') }}
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+      statuses: write
+    steps:
+      # The ARC runner image has no GitHub CLI.
+      - name: Install GitHub CLI on the self-hosted pool
+        if: runner.environment == 'self-hosted'
+        run: |
+          set -euo pipefail
+          version=2.89.0
+          sha256=d0422caade520530e76c1c558da47daebaa8e1203d6b7ff10ad7d6faba3490d8
+          archive="${RUNNER_TEMP}/gh.tar.gz"
+          curl -fsSL --retry 3 -o "${archive}" \
+            "https://github.com/cli/cli/releases/download/v${version}/gh_${version}_linux_amd64.tar.gz"
+          echo "${sha256}  ${archive}" | sha256sum -c --quiet -
+          mkdir -p "${RUNNER_TEMP}/gh-cli"
+          tar -xzf "${archive}" -C "${RUNNER_TEMP}/gh-cli" --strip-components=2 "gh_${version}_linux_amd64/bin/gh"
+          rm -f "${archive}"
+          echo "${RUNNER_TEMP}/gh-cli" >>"${GITHUB_PATH}"
+
+      - name: Fail the gate and comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+          FIX_RESULT: ${{ needs.fix.result }}
+          CHANGED: ${{ needs.fix.outputs.changed }}
+          PUSH_RESULT: ${{ needs.push.result }}
+          PUSHED: ${{ needs.push.outputs.pushed }}
+          BLOCKED: ${{ needs.fix.outputs.blocked }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
+            -f state=failure -f context=std-gate -f target_url="${RUN_URL}" \
+            -f description='Important findings remain; autofix did not resolve them' >/dev/null
+          if [ "${PUSH_RESULT}" = success ] && [ "${PUSHED}" != true ]; then
+            exit 0  # the push job already commented
+          fi
+          if [ -n "${BLOCKED}" ]; then
+            message="Claude's fix touched protected paths, so nothing was pushed. A person needs to make this change. Guard: ${BLOCKED} ${RUN_URL}"
+          elif [ "${FIX_RESULT}" = success ] && [ "${CHANGED}" != true ]; then
+            message="Claude made no changes for the findings (it may have judged them not applicable). ${RUN_URL}"
+          else
+            message="Claude autofix stopped with an error (fix: ${FIX_RESULT}, push: ${PUSH_RESULT}); nothing was pushed. ${RUN_URL}"
+          fi
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" -f body="${message}" >/dev/null

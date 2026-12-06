@@ -1,0 +1,10 @@
+# Toolchain setup used before scripts/check.sh. This file belongs to this
+# repository; the standard only calls it. Add setup-go, setup-node and so on.
+name: repo-setup
+description: Set up the toolchain for scripts/check.sh
+runs:
+  using: composite
+  steps:
+    - name: No setup needed
+      shell: bash
+      run: "true"

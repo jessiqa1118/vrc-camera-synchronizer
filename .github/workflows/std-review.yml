@@ -1,0 +1,565 @@
+# Managed by jessiqa1118/standards. Do not edit here.
+#
+# Reviews a pull request with Claude, posts one sticky review comment, hands
+# important findings to std-fix, publishes the `std-gate` commit status and,
+# when allowed, squash-merges into develop. See CONTRIBUTING.md.
+name: std-review
+
+on:
+  pull_request:
+    types: [opened, synchronize, ready_for_review, reopened]
+    branches: [develop, main]
+  # std-fix starts a new review after pushing with GITHUB_TOKEN.
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request to review
+        required: true
+        type: number
+
+permissions: {}
+
+concurrency:
+  group: std-review-${{ github.event.pull_request.number || inputs.pr_number }}
+  cancel-in-progress: true
+
+jobs:
+  context:
+    name: Resolve the pull request
+    if: vars.STANDARDS_REVIEW_ENABLED != 'false'
+    runs-on: ${{ fromJSON(vars.WRITE_RUNNER || '"ubuntu-latest"') }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      # Only for the merge: manual label on the first standards pull request.
+      pull-requests: write
+      statuses: write
+    outputs:
+      eligible: ${{ steps.pr.outputs.eligible }}
+      fixable: ${{ steps.pr.outputs.fixable }}
+      bootstrap: ${{ steps.base.outputs.bootstrap }}
+      number: ${{ steps.pr.outputs.number }}
+      base_ref: ${{ steps.pr.outputs.base_ref }}
+      base_sha: ${{ steps.pr.outputs.base_sha }}
+      base_tip: ${{ steps.pr.outputs.base_tip }}
+      head_ref: ${{ steps.pr.outputs.head_ref }}
+      head_sha: ${{ steps.pr.outputs.head_sha }}
+    steps:
+      # The ARC runner image has no GitHub CLI.
+      - name: Install GitHub CLI on the self-hosted pool
+        if: runner.environment == 'self-hosted'
+        run: |
+          set -euo pipefail
+          version=2.89.0
+          sha256=d0422caade520530e76c1c558da47daebaa8e1203d6b7ff10ad7d6faba3490d8
+          archive="${RUNNER_TEMP}/gh.tar.gz"
+          curl -fsSL --retry 3 -o "${archive}" \
+            "https://github.com/cli/cli/releases/download/v${version}/gh_${version}_linux_amd64.tar.gz"
+          echo "${sha256}  ${archive}" | sha256sum -c --quiet -
+          mkdir -p "${RUNNER_TEMP}/gh-cli"
+          tar -xzf "${archive}" -C "${RUNNER_TEMP}/gh-cli" --strip-components=2 "gh_${version}_linux_amd64/bin/gh"
+          rm -f "${archive}"
+          echo "${RUNNER_TEMP}/gh-cli" >>"${GITHUB_PATH}"
+
+      - name: Read and check the pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+          APP_BOT: ${{ vars.STANDARDS_APP_SLUG && format('{0}[bot]', vars.STANDARDS_APP_SLUG) || '' }}
+        run: |
+          set -euo pipefail
+          # Same repository, ready, and written by a person or the standards app.
+          gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" | python3 -I -c '
+          import json, os, sys
+          pr = json.load(sys.stdin)
+          bot = os.environ["APP_BOT"]
+          same = bool(pr["head"]["repo"]) and pr["head"]["repo"]["full_name"] == pr["base"]["repo"]["full_name"]
+          human = pr["user"]["type"] != "Bot"
+          eligible = pr["state"] == "open" and not pr["draft"] and same and (human or (bot != "" and pr["user"]["login"] == bot))
+          fixable = pr["base"]["ref"] == "develop" and human and pr["head"]["ref"].startswith("if/")
+          print("number=%d" % pr["number"])
+          for key in ("base", "head"):
+              print("%s_ref=%s" % (key, pr[key]["ref"]))
+              print("%s_sha=%s" % (key, pr[key]["sha"]))
+          print("eligible=" + str(bool(eligible)).lower())
+          print("fixable=" + str(bool(fixable)).lower())
+          ' >>"${GITHUB_OUTPUT}"
+          # The live tip of the target branch; the pull request's base.sha can lag behind it.
+          base_ref="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq .base.ref)"
+          base_tip="$(gh api "repos/${GITHUB_REPOSITORY}/branches/${base_ref}" --jq .commit.sha)"
+          echo "base_tip=${base_tip}" >>"${GITHUB_OUTPUT}"
+
+      - name: Check that the base revision carries the standard
+        id: base
+        if: steps.pr.outputs.eligible == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ steps.pr.outputs.base_sha }}
+        run: |
+          if gh api "repos/${GITHUB_REPOSITORY}/contents/.github/standards/std.py?ref=${BASE_SHA}" >/dev/null 2>&1; then
+            echo "bootstrap=false" >>"${GITHUB_OUTPUT}"
+          else
+            echo "bootstrap=true" >>"${GITHUB_OUTPUT}"
+          fi
+
+      - name: Mark the gate
+        if: steps.pr.outputs.eligible == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          BOOTSTRAP: ${{ steps.base.outputs.bootstrap }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+        run: |
+          # The first standards pull request cannot be reviewed yet (the base
+          # has no standard). It is not a failure, so the gate shows success
+          # with a description that says a person merges it, and no automerge
+          # job runs for it.
+          if [ "${BOOTSTRAP}" = true ]; then
+            state=success; description='manual merge: first standards PR, not reviewed by Claude; a person merges it'
+          else
+            state=pending; description='Claude review running'
+          fi
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
+            -f state="${state}" -f context=std-gate -f description="${description}" >/dev/null
+          if [ "${BOOTSTRAP}" = true ]; then
+            gh api --method POST "repos/${GITHUB_REPOSITORY}/labels" -f name='merge: manual' -f color=d4a72c \
+              -f description='A person merges this pull request' >/dev/null 2>&1 || true
+            gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels" -f 'labels[]=merge: manual' >/dev/null ||
+              echo "::warning::Could not add the label 'merge: manual'."
+          fi
+
+  review:
+    name: Review with Claude
+    needs: context
+    if: needs.context.outputs.eligible == 'true' && needs.context.outputs.bootstrap == 'false'
+    # Read-only token plus the Claude credential: allowed on the self-hosted
+    # pool. Jobs with a write permission stay on GitHub-hosted runners.
+    runs-on: ${{ fromJSON(vars.STANDARDS_RUNNER || '"ubuntu-latest"') }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      important: ${{ steps.record.outputs.important }}
+      findings: ${{ steps.record.outputs.findings }}
+      autofix_rounds: ${{ steps.record.outputs.autofix_rounds }}
+      auto_merge_allowed: ${{ steps.record.outputs.auto_merge_allowed }}
+    steps:
+      - name: Check out the pull request head
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.context.outputs.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: Install GitHub CLI on the self-hosted pool
+        if: runner.environment == 'self-hosted'
+        run: |
+          set -euo pipefail
+          version=2.89.0
+          sha256=d0422caade520530e76c1c558da47daebaa8e1203d6b7ff10ad7d6faba3490d8
+          archive="${RUNNER_TEMP}/gh.tar.gz"
+          curl -fsSL --retry 3 -o "${archive}" \
+            "https://github.com/cli/cli/releases/download/v${version}/gh_${version}_linux_amd64.tar.gz"
+          echo "${sha256}  ${archive}" | sha256sum -c --quiet -
+          mkdir -p "${RUNNER_TEMP}/gh-cli"
+          tar -xzf "${archive}" -C "${RUNNER_TEMP}/gh-cli" --strip-components=2 "gh_${version}_linux_amd64/bin/gh"
+          rm -f "${archive}"
+          echo "${RUNNER_TEMP}/gh-cli" >>"${GITHUB_PATH}"
+
+      - name: Load trusted controls from the base revision
+        id: controls
+        env:
+          BASE_SHA: ${{ needs.context.outputs.base_sha }}
+        run: |
+          set -euo pipefail
+          control="${RUNNER_TEMP}/std-control"
+          mkdir -p "${control}"
+          git show "${BASE_SHA}:.github/standards/std.py" >"${control}/std.py"
+          git show "${BASE_SHA}:.github/standards/prompts/review.md" >"${control}/review.md"
+          git show "${BASE_SHA}:.github/standards.local.json" >"${control}/standards.local.json" 2>/dev/null || true
+          echo "CONTROL=${control}" >>"${GITHUB_ENV}"
+          delimiter="PROMPT_$(openssl rand -hex 16)"
+          { echo "review<<${delimiter}"; cat "${control}/review.md"; echo "${delimiter}"; } >>"${GITHUB_OUTPUT}"
+
+      - name: Prepare the run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.context.outputs.number }}
+          BASE_SHA: ${{ needs.context.outputs.base_sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p .std-work
+          echo '.std-work/' >>.git/info/exclude
+          echo "${BASE_SHA}" >.std-work/base-sha
+          gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" \
+            --jq '"# Pull request #" + (.number|tostring) + ": " + .title + "\n\nTarget: " + .base.ref + "\n\n" + (.body // "")' \
+            >.std-work/pr.md
+          python3 -I "${CONTROL}/std.py" pin --base "${BASE_SHA}"
+          git status --porcelain >.std-work/status-before
+
+      - name: Review the change
+        uses: anthropics/claude-code-action@9f8ede8e419ef9c96137a6e6da7e943d25a08412 # v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          # Re-runs are dispatched by std-fix; the context job still requires
+          # a pull request written by a person or the standards app.
+          allowed_bots: ${{ format('github-actions,{0}', vars.STANDARDS_APP_SLUG || 'github-actions') }}
+          prompt: |
+            ${{ steps.controls.outputs.review }}
+
+            Task: write the JSON review to `.std-work/review.json`.
+          claude_args: >-
+            --max-turns 40
+            --allowedTools "Read,Glob,Grep,Write,Bash(git diff:*),Bash(git log:*),Bash(git show:*)"
+            --disallowedTools "Edit,Bash(git push:*),Bash(git commit:*),Bash(gh:*),Bash(curl:*),WebFetch,WebSearch"
+
+      - name: Record the review
+        id: record
+        env:
+          HEAD_SHA: ${{ needs.context.outputs.head_sha }}
+          BASE_SHA: ${{ needs.context.outputs.base_sha }}
+        run: |
+          set -euo pipefail
+          git status --porcelain >.std-work/status-after
+          if ! cmp -s .std-work/status-before .std-work/status-after; then
+            diff .std-work/status-before .std-work/status-after | head -n 50 || true
+            echo "::error::The review changed the working tree."
+            exit 1
+          fi
+          python3 -I "${CONTROL}/std.py" unpin
+          out="${RUNNER_TEMP}/std-review"
+          mkdir -p "${out}"
+          cp .std-work/review.json "${out}/review.json"
+          python3 -I "${CONTROL}/std.py" review --input "${out}/review.json" \
+            --comment "${out}/comment.md" --title "Claude review of ${HEAD_SHA}" >>"${GITHUB_OUTPUT}"
+          python3 -I "${CONTROL}/std.py" autofix-rounds --ref HEAD >>"${GITHUB_OUTPUT}"
+          # classify reads the repository's local config from the base copy.
+          cp "${CONTROL}/standards.local.json" .github/standards.local.json 2>/dev/null || rm -f .github/standards.local.json
+          python3 -I "${CONTROL}/std.py" classify --base "${BASE_SHA}" | grep '^auto_merge_allowed=' >>"${GITHUB_OUTPUT}"
+          git checkout HEAD -- .github/standards.local.json 2>/dev/null || rm -f .github/standards.local.json
+
+      - name: Upload the review
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: std-review-${{ needs.context.outputs.number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/std-review
+          retention-days: 14
+
+  comment:
+    name: Post the review comment
+    needs: [context, review]
+    runs-on: ${{ fromJSON(vars.WRITE_RUNNER || '"ubuntu-latest"') }}
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      # The ARC runner image has no GitHub CLI.
+      - name: Install GitHub CLI on the self-hosted pool
+        if: runner.environment == 'self-hosted'
+        run: |
+          set -euo pipefail
+          version=2.89.0
+          sha256=d0422caade520530e76c1c558da47daebaa8e1203d6b7ff10ad7d6faba3490d8
+          archive="${RUNNER_TEMP}/gh.tar.gz"
+          curl -fsSL --retry 3 -o "${archive}" \
+            "https://github.com/cli/cli/releases/download/v${version}/gh_${version}_linux_amd64.tar.gz"
+          echo "${sha256}  ${archive}" | sha256sum -c --quiet -
+          mkdir -p "${RUNNER_TEMP}/gh-cli"
+          tar -xzf "${archive}" -C "${RUNNER_TEMP}/gh-cli" --strip-components=2 "gh_${version}_linux_amd64/bin/gh"
+          rm -f "${archive}"
+          echo "${RUNNER_TEMP}/gh-cli" >>"${GITHUB_PATH}"
+
+      - name: Download the review
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: std-review-${{ needs.context.outputs.number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/std-review
+
+      - name: Create or update the sticky comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.context.outputs.number }}
+        run: |
+          set -euo pipefail
+          comment="${RUNNER_TEMP}/std-review/comment.md"
+          comment_id="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments?per_page=100" \
+            --jq '[.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- std-review -->")))] | last | .id // empty')"
+          if [ -n "${comment_id}" ]; then
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${comment_id}" -F "body=@${comment}" >/dev/null
+          else
+            gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" -F "body=@${comment}" >/dev/null
+          fi
+
+  fix:
+    name: Fix important findings
+    needs: [context, review]
+    if: >-
+      needs.context.outputs.fixable == 'true' &&
+      needs.review.outputs.important != '0' &&
+      fromJSON(needs.review.outputs.autofix_rounds) < fromJSON(vars.STANDARDS_AUTOFIX_MAX_ROUNDS || '2')
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: write
+      statuses: write
+    uses: ./.github/workflows/std-fix.yml
+    with:
+      pr_number: ${{ fromJSON(needs.context.outputs.number) }}
+      head_ref: ${{ needs.context.outputs.head_ref }}
+      head_sha: ${{ needs.context.outputs.head_sha }}
+      base_sha: ${{ needs.context.outputs.base_sha }}
+      review_artifact: std-review-${{ needs.context.outputs.number }}-${{ github.run_id }}-${{ github.run_attempt }}
+    secrets: inherit
+
+  gate:
+    # Not named std-gate: a skipped check run with that name could satisfy a
+    # ruleset that requires the std-gate commit status.
+    name: Publish the gate status
+    needs: [context, review]
+    if: always() && needs.context.outputs.eligible == 'true' && needs.context.outputs.bootstrap == 'false'
+    runs-on: ${{ fromJSON(vars.WRITE_RUNNER || '"ubuntu-latest"') }}
+    timeout-minutes: 40
+    permissions:
+      checks: read
+      statuses: write
+      # Only for the merge: auto / merge: manual label.
+      pull-requests: write
+    outputs:
+      passed: ${{ steps.decide.outputs.passed }}
+      mode: ${{ steps.mode.outputs.mode || 'manual' }}
+    steps:
+      # The ARC runner image has no GitHub CLI.
+      - name: Install GitHub CLI on the self-hosted pool
+        if: runner.environment == 'self-hosted'
+        run: |
+          set -euo pipefail
+          version=2.89.0
+          sha256=d0422caade520530e76c1c558da47daebaa8e1203d6b7ff10ad7d6faba3490d8
+          archive="${RUNNER_TEMP}/gh.tar.gz"
+          curl -fsSL --retry 3 -o "${archive}" \
+            "https://github.com/cli/cli/releases/download/v${version}/gh_${version}_linux_amd64.tar.gz"
+          echo "${sha256}  ${archive}" | sha256sum -c --quiet -
+          mkdir -p "${RUNNER_TEMP}/gh-cli"
+          tar -xzf "${archive}" -C "${RUNNER_TEMP}/gh-cli" --strip-components=2 "gh_${version}_linux_amd64/bin/gh"
+          rm -f "${archive}"
+          echo "${RUNNER_TEMP}/gh-cli" >>"${GITHUB_PATH}"
+
+      # Shows on the pull request, before anything merges, whether the
+      # automerge job below will merge it or a person has to. Same conditions
+      # as that job, except the head/base checks it makes at merge time.
+      - name: Label the merge mode
+        id: mode
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.context.outputs.number }}
+          AUTO: >-
+            ${{ needs.context.outputs.base_ref == 'develop' &&
+            needs.context.outputs.fixable == 'true' &&
+            needs.review.outputs.auto_merge_allowed == 'true' &&
+            vars.STANDARDS_AUTO_MERGE != 'false' }}
+        # A label error must never keep the gate status from being published.
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          mode=manual
+          if [ "${AUTO}" = true ]; then
+            if labels="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels" --jq '.[].name')"; then
+              grep -qx 'std:manual' <<<"${labels}" || mode=auto
+            else
+              echo "::warning::Could not read the labels; treating the merge as manual."
+            fi
+          fi
+          echo "mode=${mode}" >>"${GITHUB_OUTPUT}"
+          if [ "${mode}" = auto ]; then
+            add='merge: auto' color=2da44e text='Merges into develop automatically when std-gate passes'
+            drop='merge: manual'
+          else
+            add='merge: manual' color=d4a72c text='A person merges this pull request'
+            drop='merge: auto'
+          fi
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/labels" \
+            -f name="${add}" -f color="${color}" -f description="${text}" >/dev/null 2>&1 || true
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels" -f "labels[]=${add}" >/dev/null ||
+            echo "::warning::Could not add the label '${add}'."
+          gh api --method DELETE "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels/${drop// /%20}" >/dev/null 2>&1 || true
+
+      - name: Decide and publish the gate
+        id: decide
+        env:
+          MODE: ${{ steps.mode.outputs.mode || 'manual' }}
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.context.outputs.head_sha }}
+          REVIEW_RESULT: ${{ needs.review.result }}
+          IMPORTANT: ${{ needs.review.outputs.important }}
+          AUTOFIX_PENDING: >-
+            ${{ needs.context.outputs.fixable == 'true' && needs.review.outputs.important != '0' &&
+            fromJSON(needs.review.outputs.autofix_rounds || '0') < fromJSON(vars.STANDARDS_AUTOFIX_MAX_ROUNDS || '2') }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          status() {
+            gh api --method POST "repos/${GITHUB_REPOSITORY}/statuses/${SHA}" \
+              -f state="$1" -f context=std-gate -f description="${MODE} merge: $2" -f target_url="${RUN_URL}" >/dev/null
+          }
+          echo "passed=false" >>"${GITHUB_OUTPUT}"
+          if [ "${REVIEW_RESULT}" != success ] || ! [[ "${IMPORTANT}" =~ ^[0-9]+$ ]]; then
+            status failure "Claude review did not complete (${REVIEW_RESULT})"; exit 0
+          fi
+          if [ "${IMPORTANT}" != 0 ]; then
+            if [ "${AUTOFIX_PENDING}" = true ]; then
+              status pending "${IMPORTANT} important finding(s); autofix running"
+            else
+              status failure "${IMPORTANT} important finding(s) remain"
+            fi
+            exit 0
+          fi
+          status pending "Review clear; waiting for std-validate"
+          for _ in $(seq 1 90); do
+            runs="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${SHA}/check-runs?check_name=std-validate&per_page=100" \
+              --jq '[.check_runs[] | select(.conclusion != "cancelled") | {status, conclusion, completed_at}]')"
+            if jq -e 'length > 0 and all(.[]; .status == "completed")' <<<"${runs}" >/dev/null; then
+              if jq -e 'sort_by(.completed_at) | last | .conclusion == "success"' <<<"${runs}" >/dev/null; then
+                status success "Review clear and std-validate passed"
+                echo "passed=true" >>"${GITHUB_OUTPUT}"
+              else
+                status failure "std-validate did not pass on this commit"
+              fi
+              exit 0
+            fi
+            sleep 20
+          done
+          status failure "Timed out waiting for std-validate"
+
+  ready:
+    # A person merges this one (merge: manual, or the first standards pull
+    # request): tell them once every check on the head has passed, so they do
+    # not have to watch it. Once per head commit. The gate passes only with
+    # zero important findings, and the fix job runs only on important
+    # findings, so no autofix can push a new head while this waits.
+    name: Tell the merger when ready
+    needs: [context, gate]
+    if: >-
+      always() && needs.context.outputs.eligible == 'true' &&
+      (needs.context.outputs.bootstrap == 'true' ||
+      (needs.gate.outputs.passed == 'true' && needs.gate.outputs.mode != 'auto'))
+    runs-on: ${{ fromJSON(vars.WRITE_RUNNER || '"ubuntu-latest"') }}
+    timeout-minutes: 40
+    permissions:
+      # Reads this run's own check suite, to leave it out of "every check".
+      actions: read
+      checks: read
+      pull-requests: write
+    steps:
+      # The ARC runner image has no GitHub CLI.
+      - name: Install GitHub CLI on the self-hosted pool
+        if: runner.environment == 'self-hosted'
+        run: |
+          set -euo pipefail
+          version=2.89.0
+          sha256=d0422caade520530e76c1c558da47daebaa8e1203d6b7ff10ad7d6faba3490d8
+          archive="${RUNNER_TEMP}/gh.tar.gz"
+          curl -fsSL --retry 3 -o "${archive}" \
+            "https://github.com/cli/cli/releases/download/v${version}/gh_${version}_linux_amd64.tar.gz"
+          echo "${sha256}  ${archive}" | sha256sum -c --quiet -
+          mkdir -p "${RUNNER_TEMP}/gh-cli"
+          tar -xzf "${archive}" -C "${RUNNER_TEMP}/gh-cli" --strip-components=2 "gh_${version}_linux_amd64/bin/gh"
+          rm -f "${archive}"
+          echo "${RUNNER_TEMP}/gh-cli" >>"${GITHUB_PATH}"
+
+      - name: Mention the merger when every check has passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.context.outputs.head_sha }}
+          PR_NUMBER: ${{ needs.context.outputs.number }}
+          MERGER: ${{ vars.STANDARDS_MERGE_OWNER || github.repository_owner }}
+        run: |
+          set -euo pipefail
+          own="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" --jq .check_suite_id)"
+          verdict=timeout
+          for _ in $(seq 1 90); do
+            runs="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${SHA}/check-runs?per_page=100" \
+              --jq "[.check_runs[] | select(.check_suite.id != ${own} and .conclusion != \"cancelled\")
+                | {name, status, conclusion, started_at}] | group_by(.name) | map(max_by(.started_at))")"
+            if jq -e 'any(.[]; .status == "completed" and (.conclusion | IN("success", "skipped", "neutral") | not))' <<<"${runs}" >/dev/null; then
+              verdict=failed; break
+            fi
+            if jq -e 'all(.[]; .status == "completed")' <<<"${runs}" >/dev/null; then
+              verdict=passed; break
+            fi
+            sleep 20
+          done
+          if [ "${verdict}" != passed ]; then
+            echo "Other checks ${verdict}; no mention."; exit 0
+          fi
+          marker="<!-- std-merge-ready ${SHA} -->"
+          if gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments?per_page=100" \
+              --jq '.[].body' | grep -qF "${marker}"; then
+            echo "Already mentioned for ${SHA}."; exit 0
+          fi
+          body="$(printf '%s\n@%s チェックがすべて通りました。このPRは手動マージです。確認してマージしてください。' "${marker}" "${MERGER}")"
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" -f body="${body}" >/dev/null
+
+  automerge:
+    name: Merge into develop
+    needs: [context, review, gate]
+    if: >-
+      needs.gate.outputs.passed == 'true' &&
+      needs.context.outputs.base_ref == 'develop' &&
+      needs.context.outputs.fixable == 'true' &&
+      needs.review.outputs.auto_merge_allowed == 'true' &&
+      vars.STANDARDS_AUTO_MERGE != 'false'
+    runs-on: ${{ fromJSON(vars.WRITE_RUNNER || '"ubuntu-latest"') }}
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      # The ARC runner image has no GitHub CLI.
+      - name: Install GitHub CLI on the self-hosted pool
+        if: runner.environment == 'self-hosted'
+        run: |
+          set -euo pipefail
+          version=2.89.0
+          sha256=d0422caade520530e76c1c558da47daebaa8e1203d6b7ff10ad7d6faba3490d8
+          archive="${RUNNER_TEMP}/gh.tar.gz"
+          curl -fsSL --retry 3 -o "${archive}" \
+            "https://github.com/cli/cli/releases/download/v${version}/gh_${version}_linux_amd64.tar.gz"
+          echo "${sha256}  ${archive}" | sha256sum -c --quiet -
+          mkdir -p "${RUNNER_TEMP}/gh-cli"
+          tar -xzf "${archive}" -C "${RUNNER_TEMP}/gh-cli" --strip-components=2 "gh_${version}_linux_amd64/bin/gh"
+          rm -f "${archive}"
+          echo "${RUNNER_TEMP}/gh-cli" >>"${GITHUB_PATH}"
+
+      - name: Squash-merge the reviewed head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.context.outputs.number }}
+          HEAD_SHA: ${{ needs.context.outputs.head_sha }}
+          BASE_TIP: ${{ needs.context.outputs.base_tip }}
+        run: |
+          set -euo pipefail
+          pr="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"
+          if [ "$(jq -r '.state' <<<"${pr}")" != open ] || [ "$(jq -r '.draft' <<<"${pr}")" = true ]; then
+            echo "Pull request is closed or draft; not merging."; exit 0
+          fi
+          if jq -e '[.labels[].name] | index("std:manual")' <<<"${pr}" >/dev/null; then
+            echo "Labelled std:manual; a person merges this."; exit 0
+          fi
+          if [ "$(jq -r '.head.sha' <<<"${pr}")" != "${HEAD_SHA}" ]; then
+            echo "Head moved after review; the new head gets its own review."; exit 0
+          fi
+          if [ "$(gh api "repos/${GITHUB_REPOSITORY}/branches/develop" --jq .commit.sha)" != "${BASE_TIP}" ]; then
+            echo "::warning::develop moved after review; update the branch to merge."; exit 0
+          fi
+          title="$(jq -r '.title' <<<"${pr}") (#${PR_NUMBER})"
+          gh api --method PUT "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/merge" \
+            -f merge_method=squash -f sha="${HEAD_SHA}" -f commit_title="${title}" >/dev/null
+          echo "Merged #${PR_NUMBER} into develop."

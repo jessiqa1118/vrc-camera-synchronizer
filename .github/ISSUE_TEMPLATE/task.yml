@@ -1,0 +1,23 @@
+# Managed by jessiqa1118/standards.
+name: Task
+description: A change with a purpose and acceptance criteria
+body:
+  - type: textarea
+    id: purpose
+    attributes:
+      label: Purpose
+      description: Why this is needed now, and what it enables.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Observable conditions that are true when this is done.
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: Constraints, links, out of scope.

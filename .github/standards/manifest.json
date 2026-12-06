@@ -1,0 +1,18 @@
+{
+  "files": {
+    ".github/ISSUE_TEMPLATE/task.yml": "ef62e49be6ea0b68e30a1d494f7d15c288ac200024c00398d21967a5d1459e64",
+    ".github/pull_request_template.md": "1a1d8831c343f645ae195c56fed680b4fe43520e5304a8f92c4a55c9ceed3f98",
+    ".github/standards/prompts/fix.md": "b2c4f1024b578e28104d5b90965c9471683ebc6649dddbaf98718b1441feaf49",
+    ".github/standards/prompts/review.md": "7bd4ad8c2e3fd1c19be6cad53e0a495899a049a2c11018f6a6ef0ab8f4c7f033",
+    ".github/standards/review.schema.json": "256ffce359ee838ed528530b40af80096777d35f1bf50cb8eb2024fe8167c1d1",
+    ".github/standards/std.py": "4421cc59f8908a66930bf93d7612960682b29f29c9b590f664adb4ae74fd09c9",
+    ".github/workflows/std-fix.yml": "29079ff276a856fc113f29c09d1f3614215b4cd8ac8317c9c0f841f51e2de9e7",
+    ".github/workflows/std-review.yml": "f88fdff6a36cc93d4e915ee902bbabf6da39c9a9905c4fcb6516c37a2d80fc53",
+    ".github/workflows/std-validate.yml": "c27071e8cb4ee9a3dad4a9b6e0b35e0af4fdcf215c547ca8f4fa3abc01f26d36",
+    "AGENTS.md": "76df8b938dc5ed26c3bde6e7a3d45fd515243ee1fae86993451789a4dea5b6fd",
+    "CLAUDE.md": "f33ea18ceb0cf6bd43e2684d1d1b022cc396e44328bc71b8344f9848c5807cc6",
+    "CONTRIBUTING.md": "1efa4cc80386a8495d6fb6a20fecbb7d5c52e379375343e57e267d821f5b3cb6"
+  },
+  "source": "jessiqa1118/standards",
+  "version": "v0.1.3"
+}

@@ -1,0 +1,41 @@
+# Managed by jessiqa1118/standards. Do not edit here.
+#
+# Runs the repository's own checks (scripts/check.sh) and reports drift from
+# the standard as warnings. std-gate waits for this check on the same commit.
+name: std-validate
+
+on:
+  pull_request:
+    branches: [develop, main]
+  push:
+    branches: [develop, main]
+  # std-fix starts this after pushing with GITHUB_TOKEN.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: std-validate-${{ github.ref }}-${{ github.event.pull_request.head.sha || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: std-validate
+    runs-on: ${{ fromJSON(vars.STANDARDS_RUNNER || '"ubuntu-latest"') }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Set up the repository toolchain
+        uses: ./.github/actions/repo-setup
+
+      - name: Run repository checks
+        run: ./scripts/check.sh
+
+      - name: Report drift from the standard
+        if: always()
+        run: python3 -I .github/standards/std.py drift

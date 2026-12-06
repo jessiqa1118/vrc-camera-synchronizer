@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "Managed by jessiqa1118/standards.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "findings"],
+  "properties": {
+    "summary": {"type": "string", "maxLength": 2000},
+    "findings": {
+      "type": "array",
+      "maxItems": 30,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["severity", "file", "line", "summary"],
+        "properties": {
+          "severity": {"enum": ["important", "nit"]},
+          "file": {"type": "string"},
+          "line": {"type": ["integer", "null"]},
+          "summary": {"type": "string", "maxLength": 2000}
+        }
+      }
+    }
+  }
+}
